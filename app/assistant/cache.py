@@ -29,7 +29,7 @@ def current_scope(tenant_id: str) -> Scope:
         row = conn.execute("SELECT version FROM knowledge_version WHERE tenant_id = %s", (tenant_id,)).fetchone()
     version = row[0] if row else 0
     # O modelo recebe a data atual; uma resposta não vale para o dia seguinte.
-    return Scope(tenant_id, f"base={version} dia={prompt.now().date()} ia={_PROFILE}")
+    return Scope(tenant_id, f"dia={prompt.now().date()} ia={_PROFILE}")
 
 
 def invalidate(conn: psycopg.Connection, tenant_id: str) -> None:
@@ -51,8 +51,8 @@ def question_key(question: str) -> str:
 def get_exact(scope: Scope, question: str) -> dict | None:
     with db.connect() as conn:
         row = conn.execute(
-            "SELECT response FROM answer_cache WHERE tenant_id = %s AND context = %s AND question_key = %s",
-            (scope.tenant_id, scope.context, question_key(question))).fetchone()
+            "SELECT response FROM answer_cache WHERE context = %s AND question_key = %s",
+            (scope.context, question_key(question))).fetchone()
     return row[0] if row else None
 
 
@@ -71,8 +71,8 @@ def get_semantic(scope: Scope, embedding: list[float]) -> tuple[dict, float] | N
     with db.connect() as conn:
         row = conn.execute(
             "SELECT response, 1 - (embedding <=> %s::vector) AS similarity FROM semantic_cache "
-            "WHERE tenant_id = %s AND context = %s ORDER BY embedding <=> %s::vector LIMIT 1",
-            (vector, scope.tenant_id, scope.context, vector),
+            "WHERE context = %s ORDER BY embedding <=> %s::vector LIMIT 1",
+            (vector, scope.context, vector),
         ).fetchone()
     if row and row[1] >= config.SEMANTIC_CACHE_THRESHOLD:
         return row[0], float(row[1])
