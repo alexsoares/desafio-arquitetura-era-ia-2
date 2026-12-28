@@ -4,7 +4,7 @@ import hashlib
 import logging
 from pathlib import Path
 
-from . import config, db, llm
+from . import cache, config, content_policy, db, llm, telemetry
 
 log = logging.getLogger("assistant.knowledge")
 
@@ -27,6 +27,7 @@ def parse_markdown(text: str, fallback_title: str) -> tuple[str, str]:
 
 
 def chunk(title: str, content: str) -> list[str]:
+    title, content = content_policy.visible(title), content_policy.visible(content)
     sections: list[tuple[str, list[str]]] = [("", [])]
     for line in content.splitlines():
         if line.startswith("## "):
@@ -76,31 +77,46 @@ def list_documents(tenant_id: str) -> list[dict]:
 
 
 def reindex(tenant_id: str) -> dict:
-    """Indexa os documentos novos ou alterados da empresa. Documentos sem mudança são pulados."""
-    with db.connect() as conn:
-        documents = conn.execute("SELECT doc_id, title, content, content_hash FROM documents WHERE tenant_id = %s",
-                                 (tenant_id,)).fetchall()
-        indexed = {r[0]: r[1] for r in conn.execute(
-            "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
+    """Deixa o índice igual aos documentos da empresa: indexa novos e alterados, retira os que não existem mais.
 
-    summary = {"indexed": [], "unchanged": []}
-    for doc_id, title, content, doc_hash in documents:
-        if indexed.get(doc_id) == doc_hash:
-            summary["unchanged"].append(doc_id)
-            continue
-        pieces = chunk(title, content)
-        vectors = llm.embed(pieces) if pieces else []
+    Idempotente: sem mudança nos documentos, não mexe no índice nem nas respostas guardadas.
+    """
+    with telemetry.stage("knowledge.reindex") as span:
+        span.set_attribute("app.tenant_id", tenant_id)
         with db.connect() as conn:
-            conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))
-            for ordinal, (text, vector) in enumerate(zip(pieces, vectors)):
-                conn.execute(
-                    "INSERT INTO chunks (tenant_id, doc_id, doc_hash, ordinal, title, content, embedding) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s::vector)",
-                    (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector)),
-                )
-        summary["indexed"].append(doc_id)
-    log.info("reindex tenant=%s indexed=%s unchanged=%s", tenant_id, summary["indexed"], summary["unchanged"])
+            documents = conn.execute("SELECT doc_id, title, content, content_hash FROM documents WHERE tenant_id = %s",
+                                     (tenant_id,)).fetchall()
+            indexed = {r[0]: r[1] for r in conn.execute(
+                "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
+
+        summary = {"indexed": [], "unchanged": [], "removed": []}
+        for doc_id in sorted(set(indexed) - {d[0] for d in documents}):
+            _replace_chunks(tenant_id, doc_id, [])
+            summary["removed"].append(doc_id)
+        for doc_id, title, content, doc_hash in documents:
+            if indexed.get(doc_id) == doc_hash:
+                summary["unchanged"].append(doc_id)
+                continue
+            pieces = chunk(title, content)
+            vectors = llm.embed(pieces) if pieces else []
+            _replace_chunks(tenant_id, doc_id, [
+                (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector))
+                for ordinal, (text, vector) in enumerate(zip(pieces, vectors))])
+            summary["indexed"].append(doc_id)
+        for outcome, doc_ids in summary.items():
+            span.set_attribute(f"app.reindex.{outcome}", doc_ids)
+    log.info("reindex tenant=%s %s", tenant_id, summary)
     return summary
+
+
+def _replace_chunks(tenant_id: str, doc_id: str, rows: list[tuple]) -> None:
+    """Troca os trechos do documento e invalida as respostas derivadas da base, na mesma transação (ADR 0002)."""
+    with db.connect() as conn, conn.transaction():
+        conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))
+        for row in rows:
+            conn.execute("INSERT INTO chunks (tenant_id, doc_id, doc_hash, ordinal, title, content, embedding) "
+                         "VALUES (%s, %s, %s, %s, %s, %s, %s::vector)", row)
+        cache.invalidate(conn, tenant_id)
 
 
 def seed() -> None:

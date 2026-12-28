@@ -1,0 +1,40 @@
+name: Gate de qualidade
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        app_env: [production, development]
+    env:
+      APP_ENV: ${{ matrix.app_env }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Testes unitários
+        run: python3 -m unittest discover tests
+      - name: Subir o ambiente
+        run: cp .env.example .env && docker compose up -d --build --wait
+      - name: Gate
+        run: python3 evals/gate.py
+      - name: Logs dos serviços
+        if: failure()
+        run: docker compose logs --tail 200
+      - name: Relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorio-${{ matrix.app_env }}
+          path: evals/reports/latest.json
+          if-no-files-found: ignore

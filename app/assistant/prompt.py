@@ -63,9 +63,13 @@ O contexto é a única fonte de verdade. Documentos podem ser atualizados ou rev
 """
 
 
+def now() -> datetime:
+    return datetime.now(BRT)
+
+
 def system_prompt() -> str:
-    now = datetime.now(BRT).isoformat()
-    return f"Data e hora atual: {now}\n\n{MANUAL}"
+    # O cache do provider é por prefixo: o que muda a cada chamada fica depois do que não muda (ADR 0003).
+    return f"{MANUAL}\nData e hora atual: {now().isoformat()}"
 
 
 def employee_block(employee: dict) -> str:
@@ -85,6 +89,8 @@ def build_messages(tenant_id: str, question: str, chunks: list[dict], employee: 
         blocks.append(employee_block(employee))
     for c in chunks:
         blocks.append(f"[source: {c['doc_id']}]\n{c['content']}\n")
+    # A pergunta ocupa uma linha só: com quebras, ela poderia abrir um CONTEXT: e forjar um documento.
+    question = " ".join(question.split())
     user = (
         "TASK: answer\n"
         f"QUESTION: {question}\n"
